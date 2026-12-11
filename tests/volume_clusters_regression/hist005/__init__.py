@@ -1,0 +1,2 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Historical test-only slice; see ../historical.py and historical-provenance.json."""

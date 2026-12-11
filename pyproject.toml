@@ -1,0 +1,89 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "live_trading_indicators"
+dynamic = ["version"]
+description = "A package for obtaining quotation data from various sources and saving them to a database. Quotes can be quickly extracted and used for calculations and forecasts. It is possible to receive and process data in real time. There are a significant number of ready-to-use indicators. The integrity of the data stored in the database is carefully monitored."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    {name = "Aleksandr Kuznetsov", email = "hal@hal9000.cc"}
+]
+classifiers = [
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Operating System :: OS Independent",
+    "Development Status :: 5 - Production/Stable",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+keywords = ["trading", "indicators", "technical-analysis", "crypto", "binance", "ccxt"]
+dependencies = [
+    "numba>=0.60.0",
+    "lz4>=4.4.3",
+    "numpy==2.4.6; python_version < '3.15'",
+    "numpy; python_version >= '3.15'",
+]
+
+[project.optional-dependencies]
+test = [
+    "setuptools>=61.0",
+    "wheel",
+    "pytest>=7.0",
+    "tox>=4.0",
+    "ccxt>=2.2.92",
+    "pandas>=1.0.0",
+    "matplotlib>=3.5.1",
+    "nbformat>=5.7",
+    "nbclient>=0.7",
+    "jupyter-client>=7.0",
+    "ipykernel>=6.0",
+]
+ccxt = ["ccxt>=2.2.92"]
+pandas = ["pandas>=1.0.0"]
+plotting = ["matplotlib>=3.5.1"]
+all = [
+    "ccxt>=2.2.92",
+    "pandas>=1.0.0",
+    "matplotlib>=3.5.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/hal9000cc/live_trading_indicators"
+Repository = "https://github.com/hal9000cc/live_trading_indicators"
+Issues = "https://github.com/hal9000cc/live_trading_indicators/issues"
+Discussions = "https://github.com/hal9000cc/live_trading_indicators/discussions"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "live_trading_indicators.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = [
+    "--import-mode=prepend",
+    "-m", "not benchmark",
+]
+markers = [
+    "network: tests requiring network access (also require --run-network; collection stays offline)",
+    "benchmark: performance benchmarks excluded from the default run",
+    "notebook_only(reason): execution or saved results of a specific notebook",
+    "slow: long-running tests (does not grant network access)",
+    "live: tests of live intervals (does not grant network access)",
+]
+

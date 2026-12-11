@@ -1,0 +1,128 @@
+# Full offline validation
+
+Run commands from the root of a clean Git checkout with
+[test dependencies](../development.md) installed. After setup, the ordinary
+suite uses neither public APIs nor the personal quotation cache.
+
+## Small runs
+
+For a quick scenario check of the current API:
+
+```sh
+python -m pytest tests/scenarios/test_small_path.py -q
+```
+
+This opens a second pool in the same process with a registered local source.
+It is a useful scenario check, but does not establish SQLite readability
+after the writer process exits.
+
+### SQLite across processes
+
+Before a long run, and after changing the relevant path, exercise a small
+end-to-end profile using the same process boundaries and working paths as
+the larger run. For an offline check, use this procedure:
+
+1. Select an interpreter with [test dependencies](../development.md), a checkout
+   and a new run directory. Separate retained data and reports from temporary
+   runtime files. Set a new SQLite database path, separate configuration/log/cache
+   paths, a source ID, symbol, timeframe and a small UTC range of complete closed
+   days. Do not use the personal quotation database. Prepare an independent
+   table of expected `time/open/high/low/close/volume`: fixed timestamps and
+   explicit values, not results calculated by LTI.
+2. Start a real writer. Register a local source only in that process, returning
+   the specified rows at the external source boundary. Call public
+   `Indicators(...)` and `OHLCV(symbol, timeframe)` with the selected database;
+   LTI performs processing, aggregation and storage. Check all six fields
+   against expectations and confirm the expected daily records in SQLite.
+   Block network transport externally for the entire process tree, including
+   children, and retain a negative network probe.
+3. Wait for the writer and its parent/manager, if present, to exit. Record exit
+   codes and confirm no members of their sessions remain. After database closure,
+   record its resolved path, file identity (device/inode where available)
+   and SHA-256.
+4. Start a new offline reader process that neither imports nor registers the
+   source adapter and does not reuse the writer's pool. Open the same file with
+   `sqlite3` using URI `mode=ro` and `PRAGMA query_only=ON`. Require `ok` from
+   `PRAGMA integrity_check` and rejection of writes. Independently of LTI's
+   loader, decode all six `quotes` columns according to `compression_type`.
+   Compare `source/symbol/timeframe/day` keys, order, types, row counts and exact
+   values with the original table. `raw_probe` in `tests/core/test_cache_utc.py`
+   illustrates this SQL-reading boundary; that test is not a standalone
+   process runner.
+5. Wait for the reader and its parent to exit and confirm session termination.
+   Compare the same database's identity and SHA-256 before and after reading.
+   Retain commands, cwd, relevant environment settings, versions, actual import
+   paths, source revision/blobs, process IDs and identities, start/exit order,
+   stdout/stderr, expected/read rows, a file inventory and hashes.
+6. After all processes have exited, remove only that run's temporary runtime.
+   Preserve the original database, inputs, logs and results. In another new
+   process, reread all six fields and recheck integrity, identity and SHA-256
+   after cleanup. An error, remaining process, network request or data mismatch
+   fails the profile.
+
+Use a runner that explicitly accepts the selected Python, checkout and run
+directory and retains the observations above. A successful process exit does
+not replace the data checks. This small profile verifies process boundaries;
+run the full suite separately.
+
+## Full suite
+
+In a POSIX shell, retain both exit statuses:
+
+```sh
+pytest_status=0
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q --junitxml=.pytest_cache/offline-report.xml || pytest_status=$?
+report_status=0
+python tools/testing/check_offline_run.py .pytest_cache/offline-report.xml || report_status=$?
+test "$pytest_status" -eq 0 && test "$report_status" -eq 0
+```
+
+In another shell, run both commands and check both exit codes.
+Use `python -m tox` for the supported CPython matrix. A missing interpreter
+or pytest error does not count as a successful check.
+
+On Windows, use the [native Windows procedure](windows-tests.md#run-and-verify)
+for the small workflow check and full Windows suite. Both profiles use an
+exact checkout and retain the pytest and checker outcomes.
+
+## Report validation
+
+`tools/testing/check_offline_run.py` performs a fresh collection with the same
+Python from its own checkout. It checks every JUnit identity, required group,
+uniqueness, XML counter and actual marker. Partial reports, unknown or duplicate
+IDs, failures/errors and unexpected skips/xfails are rejected. Standard network
+and benchmark exclusions are allowed only under the ordinary suite's actual
+markers and rules. The report covers exactly the current checkout's tests; no
+sidecar files, historical contexts or extra evidence directories are part of
+this gate.
+
+The Windows full profile includes numeric pytest benchmarks. Its only offline
+exclusions are explicitly listed notebook cases with verified collection marks
+and JUnit skip reasons. The existing network opt-in stays separate. Windows
+reports must include a row for each in-scope test, including each authorized
+skip.
+
+Empty original pointer files are tracked in the
+[test location map](test-migration-map.md).
+
+## Historical generator
+
+Re-running the original generator inside its historical Git context is a
+separate maintenance command with explicitly declared inputs. See
+[source-contexts.md](source-contexts.md). Ordinary pytest never launches it,
+and its absence from a report is not a rejection.
+
+## Reproducibility
+
+Retain the source revision, Python and dependency versions, exact commands,
+stdout/stderr, exit codes and reports. Running tests must not modify reference
+manifests or arrays. Python isolation and its limits are described in
+[test-environment.md](test-environment.md).
+
+A successful offline suite does not establish real exchange availability:
+[network checks](network-tests.md) run separately on the release candidate.
+
+
+---
+
+📡 Signals: [free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

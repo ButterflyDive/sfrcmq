@@ -1,0 +1,909 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import logging
+import logging.config
+import importlib
+from types import ModuleType
+from enum import Enum
+from abc import ABC, abstractmethod
+from ..config import config_load, get_logging_config
+from ..cast_input_params import *
+from ..exceptions import *
+from ..exceptions import _OHLCVRequest, _active_ohlcv_request, _ohlcv_request
+from ..timeframe import *
+from .. import datasources
+from ..indicator_data import OHLCV_data
+from ..constants import PRICE_TYPE, VOLUME_TYPE, TIME_TYPE, TIME_UNITS_IN_ONE_SECOND
+from ..period_validation import check_declared_windows
+from ..datasources.history_bounds import EMPTY, MILLISECOND, UNKNOWN, known
+
+logger = logging.getLogger(__name__)
+
+_OFFLINE_DATASOURCE_ID = 'pandas'
+
+_OFFLINE_REQUIRED_COLUMNS = ('time', 'open', 'high', 'low', 'close', 'volume')
+
+
+_UTC = dt.timezone.utc
+
+
+def _history_bounds_now():
+    # The timezone is bound at import so a frozen clock can replace the module `dt` alias
+    # while every read stays explicitly UTC.
+    return np.datetime64(dt.datetime.now(_UTC).replace(tzinfo=None), TIME_TYPE_UNIT)
+
+
+class IndicatorsMode(Enum):
+    fixed = 1
+    live = 2
+    flex = 3
+    offline = 4
+
+
+class Indicators:
+    """
+    Pool af indicators.
+
+    Indicators(datasource, date_begin, date_end, **config_mod)
+
+        datasource:
+            Source of trading quotes. The name of the module from datasources or the module itself.
+            A module of a built-in adapter is identified by its registered short name, so passing
+            the binance module equals the 'binance' string. A third-party module is identified by
+            its full import name and must provide get_source(config, datasource_id, exchange_params).
+            The built-in ccxt adapter is parametrized by an exchange, so only its string form
+            (for example 'ccxt.bybit') is a valid datasource.
+
+        date_begin, date_end:
+            Start and end dates of the indicator calculation interval. Dates are set inclusive.
+            Dates can be set as date, datetime, datetime64, string ISO 8601, or as an integer of the form YYYYMMDD.
+            A DataFrame datasource defines the working period by itself; setting these dates for it
+            is a parameter error.
+
+        config_mod:
+            Configuration modification.
+    """
+
+    def __init__(self, datasource, time_begin=None, time_end=None, with_incomplete_bar=False, symbol=None,
+                 exchange_params=None,
+                 **config_mod):
+
+        self.config = config_load()
+        self.config.update(config_mod)
+
+        self.indicators = {}
+        self.cache = {}
+        self._live_days = {}
+
+        self.with_incomplete_bar = with_incomplete_bar
+
+        self.offline_timeframe = None
+        self.offline_symbol = symbol
+        self.time_begin = None
+        self.time_end = None
+        self.source_data = None
+        self.indicators_mode = None
+        self.datasource_id = None
+        self.datasource_name = None
+        self.custom_indicators = self.config.get('custom_indicators')
+
+        self.init_log()
+
+        datasource_type = type(datasource)
+        if datasource_type == str:
+
+            try:
+                datasource_module = importlib.import_module(f'..datasources.{datasource.split(".")[0]}', __package__)
+            except ModuleNotFoundError as error:
+                raise LTIExceptionBadDatasource(datasource, error.name) from error
+
+            self.init_online_source(datasource_module, datasource, exchange_params, time_begin, time_end)
+
+        elif isinstance(datasource, ModuleType):
+            self.init_online_source(datasource, self._module_datasource_id(datasource), exchange_params,
+                                    time_begin, time_end)
+        elif datasource_type.__name__ == 'DataFrame':
+            self.init_offline_source(datasource, time_begin, time_end, with_incomplete_bar)
+        else:
+            raise LTIExceptionBadDatasource(datasource)
+
+        self._history_time_begin = self.time_begin
+        self._history_time_end = self.time_end
+
+    @staticmethod
+    def _module_datasource_id(datasource_module):
+        """Return the persistent datasource id of a module: built-in short name or full import name."""
+
+        module_name = getattr(datasource_module, '__name__', None)
+        if not isinstance(module_name, str) or not module_name:
+            raise LTIExceptionBadDatasource(datasource_module)
+
+        builtin_prefix = f'{datasources.__name__}.'
+        short_name = module_name[len(builtin_prefix):] if module_name.startswith(builtin_prefix) else None
+        if short_name is not None and (not short_name or '.' in short_name):
+            raise LTIExceptionBadDatasource(module_name)
+
+        if not callable(getattr(datasource_module, 'get_source', None)):
+            if module_name in ('ccxt', f'{builtin_prefix}ccxt'):
+                raise LTIExceptionBadDatasource(
+                    f'{module_name} is a ccxt module without an exchange; '
+                    'pass a datasource string like "ccxt.bybit"')
+            raise LTIExceptionBadDatasource(
+                f'{module_name} is not a datasource module: '
+                'it has no get_source(config, datasource_id, exchange_params)')
+
+        if short_name == 'ccxt':
+            raise LTIExceptionBadDatasource(
+                f'{module_name} is the built-in ccxt module without an exchange; '
+                'pass a datasource string like "ccxt.bybit"')
+
+        return short_name if short_name is not None else module_name
+
+    def init_offline_source(self, datasource, time_begin, time_end, with_incomplete_bar):
+
+        for parameter_name, parameter_value in (('time_begin', time_begin), ('time_end', time_end)):
+            if parameter_value is not None:
+                raise LTIExceptionBadParameterValue(
+                    f'{parameter_name} cannot be set for a dataframe datasource: '
+                    'the table defines the working period')
+
+        if with_incomplete_bar:
+            raise LTIExceptionBadParameterValue(
+                'with_incomplete_bar cannot be set for a dataframe datasource: '
+                'the table defines the working period')
+
+        not_found_columns = set(_OFFLINE_REQUIRED_COLUMNS) - set(datasource.columns)
+        if not_found_columns:
+            raise LTIExceptionBadOfflineDataSource(
+                f'columns not found: {not_found_columns}'
+            )
+
+        if len(datasource) < 2:
+            raise LTIExceptionBadOfflineDataSource(
+                f'too little data: {len(datasource)} time marks, '
+                'at least two rows are required to determine the timeframe'
+            )
+
+        try:
+            time_series = datasource.time.to_numpy(dtype=TIME_TYPE, copy=True)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise LTIExceptionBadOfflineDataSource(f'cannot read the time marks from the time column: {error}') \
+                from error
+
+        if time_series.ndim != 1:
+            raise LTIExceptionBadOfflineDataSource('time marks must come from one time column')
+
+        if np.isnat(time_series[0]) or np.isnat(time_series[1]):
+            raise LTIExceptionBadOfflineDataSource(
+                f'no suitable pair of time marks to determine the timeframe: {time_series[0]} and {time_series[1]}'
+            )
+
+        try:
+            self.offline_timeframe = Timeframe.cast(int((time_series[1] - time_series[0]).astype(np.int64)))
+        except LTIExceptionBadTimeframeValue as error:
+            raise LTIExceptionBadOfflineDataSource(
+                f'no suitable pair of time marks to determine the timeframe: {time_series[0]} and {time_series[1]}'
+            ) from error
+
+        self.time_begin = time_series[0]
+        self.time_end = Timeframe.begin_of_tf(self.offline_timeframe, time_series[-1])
+
+        self.datasource_id = _OFFLINE_DATASOURCE_ID
+        self.source_data = OHLCV_data({
+            'symbol': self.offline_symbol,
+            'timeframe': self.offline_timeframe,
+            'source': self.datasource_id,
+            'time': time_series,
+            'open': datasource.open.to_numpy(dtype=PRICE_TYPE, copy=True),
+            'high': datasource.high.to_numpy(dtype=PRICE_TYPE, copy=True),
+            'low': datasource.low.to_numpy(dtype=PRICE_TYPE, copy=True),
+            'close': datasource.close.to_numpy(dtype=PRICE_TYPE, copy=True),
+            'volume': datasource.volume.to_numpy(dtype=VOLUME_TYPE, copy=True)
+        })
+
+        self.check_bar_data(self.source_data)
+
+        real = (np.isfinite(self.source_data.close) & (self.source_data.close > 0)
+                & np.isfinite(self.source_data.open) & np.isfinite(self.source_data.high)
+                & np.isfinite(self.source_data.low) & np.isfinite(self.source_data.volume)
+                & (self.source_data.low > 0) & (self.source_data.volume >= 0)
+                & (self.source_data.high >= np.maximum(self.source_data.open, self.source_data.close))
+                & (self.source_data.low <= np.minimum(self.source_data.open, self.source_data.close)))
+        times = time_series[real & ~np.isnat(time_series)]
+        self._offline_history_bounds = known(times.min(), times.max()) if len(times) else EMPTY
+
+        if self.config['restore_empty_bars']:
+            self.source_data.restore_bar_data()
+
+        self.source_data.read_only = True
+
+        self.indicators_mode = IndicatorsMode.offline
+
+    def init_online_source(self, datasource_module, datasource_id, exchange_params, time_begin, time_end):
+
+        self.datasource_id = datasource_id
+        online_source = datasource_module.get_source(self.config, datasource_id, exchange_params)
+        self.datasource_name = online_source.datasource_name()
+        self.source_data = datasources.SourceData(online_source, datasource_id, self.config)
+
+        self.time_begin = cast_time(time_begin)
+        self.time_end = cast_time(time_end, True)
+
+        if self.time_begin is not None:
+            if self.time_end is not None:
+
+                if self.time_begin > self.time_end:
+                    raise LTIExceptionTimeBeginLaterTimeEnd(self.time_begin, self.time_end)
+
+                self.indicators_mode = IndicatorsMode.fixed
+
+            else:
+                self.indicators_mode = IndicatorsMode.live
+        else:
+            if self.time_end is None:
+                self.indicators_mode = IndicatorsMode.flex
+            else:
+                raise LTIExceptionBadTimeParameter(self.time_begin)
+
+    def history_bounds(self, symbol, timeframe):
+        """Return the proven opening-time bounds of the constructor's range."""
+        timeframe = Timeframe.cast(timeframe)
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise LTIExceptionBadParameterValue('Expected a nonempty symbol string')
+        if self.indicators_mode == IndicatorsMode.offline:
+            if self.offline_symbol is not None and symbol != self.offline_symbol:
+                raise LTIExceptionSymbolNotFound(symbol)
+            if timeframe != self.offline_timeframe:
+                raise LTIExceptionBadTimeframeValue(timeframe)
+            return self._offline_history_bounds
+
+        observed_at = _history_bounds_now()
+        begin, end = self._history_time_begin, self._history_time_end
+        if self.indicators_mode == IndicatorsMode.live and begin > observed_at:
+            raise LTIExceptionBadTimeParameter('Time begin later of the now time')
+
+        observation_end = observed_at if self.with_incomplete_bar else timeframe.begin_of_tf(observed_at) - MILLISECOND
+        selected_end = observation_end if end is None else min(end, observation_end)
+        if begin is not None and timeframe.begin_of_tf(begin) > timeframe.begin_of_tf(selected_end):
+            return EMPTY
+
+        synthetic = timeframe.is_calendar or timeframe > Timeframe.t1d
+        source_tf = Timeframe.t1d if synthetic else timeframe
+
+        def query(left, right):
+            return self.source_data.history_bounds(symbol, source_tf, left, right,
+                                                   observed_at=observed_at, series=timeframe)
+
+        if not synthetic:
+            return query(None if begin is None else timeframe.begin_of_tf(begin),
+                         timeframe.begin_of_tf(selected_end))
+        if end is None:
+            bounds = query(None if begin is None else timeframe.begin_of_tf(begin),
+                           Timeframe.t1d.begin_of_tf(selected_end))
+            if bounds.status != 'known':
+                return bounds
+            if self.indicators_mode == IndicatorsMode.live:
+                return known(timeframe.begin_of_tf(bounds.first_available_time),
+                             timeframe.begin_of_tf(bounds.last_available_time))
+            return self._fixed_synthetic_history_bounds(
+                query, timeframe, bounds.first_available_time, bounds.last_available_time)
+
+        return self._fixed_synthetic_history_bounds(query, timeframe, Timeframe.t1d.begin_of_tf(begin),
+                                                    Timeframe.t1d.begin_of_tf(selected_end))
+
+    @staticmethod
+    def _fixed_synthetic_history_bounds(query, timeframe, begin, end):
+        # Fixed OHLCV aggregates require the first and last daily openings of a
+        # period. Inspect only candidate edge periods, with a fixed retry bound.
+        day = Timeframe.t1d.timedelta64()
+        for _ in range(4):
+            if begin > end:
+                return EMPTY
+            daily = query(begin, end)
+            if daily.status != 'known':
+                return daily
+
+            first = timeframe.begin_of_tf(daily.first_available_time)
+            last = timeframe.begin_of_tf(daily.last_available_time)
+            eligible = {}
+            for label in dict.fromkeys((first, last)):
+                final_day = timeframe.next_bar_time(label) - day
+                if label < daily.first_available_time or final_day > daily.last_available_time:
+                    eligible[label] = False
+                    continue
+                if label == daily.first_available_time and final_day == daily.last_available_time:
+                    eligible[label] = True
+                    continue
+                edge = query(label, final_day)
+                if edge.status == 'unknown':
+                    return UNKNOWN
+                eligible[label] = edge == known(label, final_day)
+
+            if eligible[first] and eligible[last]:
+                return known(first, last)
+            begin = begin if eligible[first] else timeframe.next_bar_time(first)
+            end = end if eligible[last] else last - day
+
+        return EMPTY if begin > end else UNKNOWN
+
+    def range_bars(self, symbol, range_size, timeframe_low='1m', start=None):
+        """Create a derived Range Bars source over the closed candles of the chosen timeframe.
+
+        range_size is mandatory: a positive finite number in the price units of the
+        instrument. timeframe_low selects the source candles (default '1m'). The
+        construction start is fixed once: the constructor time_begin (live included),
+        the first row of an offline table, or the explicit start in flex mode. The
+        returned series provides the indicator protocol (OHLCV(), SMA(period=20), ...)
+        on the produced rows; see docs/tasks/range-bars.md.
+        """
+        from ..range_bars import RangeBarsSeries
+        return RangeBarsSeries(self, symbol, range_size, timeframe_low, start)
+
+    def init_log(self):
+        logging.config.dictConfig(get_logging_config(self.config))
+
+    def __del__(self):
+        # A partially built object must not mask the original constructor error:
+        # touch the instance dict directly, never the __getattr__ indicator lookup.
+        if 'source_data' in self.__dict__:
+            del self.source_data
+        self.indicators = None
+
+    def __str__(self):
+
+        str_time_begin = self.time_begin if self.time_begin is None else self.time_begin.astype("datetime64[m]")
+        str_time_end = self.time_begin if self.time_end is None else self.time_end.astype("datetime64[m]")
+
+        str_list = [f'<Indicators> source: {self.datasource_name}',
+                    f'work period = {str_time_begin} : {str_time_end}']
+
+        return '\n'.join(str_list)
+
+    def __repr__(self):
+        return self.__str__()
+
+    def check_call_time_intervals_fixed(self, time_begin, time_end):
+
+        if time_begin is None:
+            time_begin = self.time_begin
+
+        if time_end is None:
+            time_end = self.time_end
+
+        return time_begin, time_end
+
+    def check_call_time_intervals_flex(self, time_begin, time_end):
+
+        if time_begin is None:
+            raise LTIExceptionBadTimeParameter('No time begin')
+
+        if time_end is None:
+            raise LTIExceptionBadTimeParameter('No time end')
+
+        if time_begin > time_end:
+            raise LTIExceptionTimeBeginLaterTimeEnd(time_begin, time_end)
+
+        if self.time_begin is None or self.time_begin > time_begin:
+            self.time_begin = time_begin
+
+        if self.time_end is None or self.time_end < time_end:
+            self.time_end = time_end
+
+        return time_begin, time_end
+
+    def check_call_time_intervals_live(self, time_begin, time_end, timeframe):
+
+        if time_begin is None:
+            time_begin = self.time_begin
+
+        if time_end is not None:
+            raise LTIExceptionBadTimeParameter('Time end cannot be set in live mode')
+
+        now = _history_bounds_now()
+        if time_begin > now:
+            error = LTIExceptionBadTimeParameter('Time begin later of the now time')
+            request = _active_ohlcv_request.get()
+            if request is not None and request.indicators is self and request.timeframe == timeframe:
+                request.end = now if self.with_incomplete_bar else timeframe.begin_of_tf(now) - 1
+                request.annotate(error, 'after_current_time', 'left', 'current_time', known_end=now)
+            raise error
+
+        self.time_end = now
+        return time_begin, self.live_time_end(timeframe)
+
+    def live_time_end(self, timeframe):
+        if self.with_incomplete_bar:
+            return self.time_end
+        return timeframe.begin_of_tf(self.time_end) - 1
+
+    def check_call_time_intervals(self, time_begin, time_end, timeframe):
+
+        if self.indicators_mode == IndicatorsMode.fixed:
+            return self.check_call_time_intervals_fixed(time_begin, time_end)
+        if self.indicators_mode == IndicatorsMode.flex:
+            return self.check_call_time_intervals_flex(time_begin, time_end)
+        if self.indicators_mode == IndicatorsMode.live:
+            return self.check_call_time_intervals_live(time_begin, time_end, timeframe)
+        if self.indicators_mode == IndicatorsMode.offline:
+            return self.check_call_time_intervals_fixed(time_begin, time_end)
+
+        raise NotImplementedError(self.indicators_mode)
+
+    def __getattr__(self, item):
+        # Python looks up special methods such as __deepcopy__ on instances that support the
+        # copy protocol; such names are method probes, never indicator requests.
+        if item.startswith('__') and item.endswith('__') and len(item) > 4:
+            raise AttributeError(f'{type(self).__name__} object has no attribute {item!r}')
+        return self.get_indicator(item)
+
+    def get_indicator(self, indicator_name):
+
+        indicator_proxy = self.indicators.get(indicator_name)
+        if indicator_proxy is None:
+
+            if self.indicators_mode == IndicatorsMode.offline:
+                indicator_proxy = IndicatorProxyOffline(indicator_name, self)
+            else:
+                indicator_proxy = IndicatorProxyOnline(indicator_name, self)
+
+            self.indicators[indicator_name] = indicator_proxy
+
+        return indicator_proxy
+
+    def get_out_from_cache(self, indicator, symbols, timeframe, kwargs):
+        key = self.key_from_args(indicator, symbols, timeframe, kwargs)
+        return self.cache.get(key)
+
+    def put_out_to_cache(self, indicator, symbols, timeframe, kwargs, out):
+        key = self.key_from_args(indicator, symbols, timeframe, kwargs)
+        self.cache[key] = out
+
+    def get_indicator_out_valid(self, indicator_name, symbols, timeframe, indicator_kwargs, time_begin, time_end):
+
+        if time_begin < self.time_begin:
+            return None, None
+
+        out = self.get_out_from_cache(indicator_name, symbols, timeframe, indicator_kwargs)
+
+        if out is None:
+            return None, None
+
+        if self.indicators_mode == IndicatorsMode.live:
+            if not len(out):
+                return None, None
+            # A closed label can still change when its quote arrives late.
+            return None, out
+
+        if out.first_bar_time > timeframe.begin_of_tf(self.time_begin):
+            return None, None
+
+        if timeframe.next_bar_time(out.end_bar_time) <= time_end:
+            return None, out
+
+        return out, None
+
+    def get_indicator_out_cached(self, indicator_name, indicator_module, symbols, timeframe, indicator_kwargs,
+                                 time_begin, time_end):
+
+        if self.indicators_mode == IndicatorsMode.live and indicator_name == 'OHLCV':
+            # Refresh source candles before slicing the public result.
+            out = indicator_module.get_indicator_out(self, symbols, timeframe, None, **indicator_kwargs)
+            return out[time_begin: timeframe.next_bar_time(time_end)]
+
+        out_valid, out_for_grow = self.get_indicator_out_valid(indicator_name, symbols, timeframe,
+                                                               indicator_kwargs, time_begin, time_end)
+        if out_valid is None:
+            out_valid = indicator_module.get_indicator_out(self, symbols, timeframe, out_for_grow, **indicator_kwargs)
+            self.put_out_to_cache(indicator_name, symbols, timeframe, indicator_kwargs, out_valid)
+
+        time_begin_slice = time_begin
+        if self.indicators_mode != IndicatorsMode.live and self.indicators_mode != IndicatorsMode.offline:
+
+            if timeframe.next_bar_time(out_valid.time[-1]) < time_end:
+                if not timeframe.is_calendar and timeframe.value <= TIME_UNITS_IN_ONE_DAY:
+                    raise self._coverage_period_error(indicator_name, symbols, timeframe, 'right')
+                else:
+                    if out_valid.time[-1] < timeframe.prev_bar_time(time_end):
+                        raise self._coverage_period_error(indicator_name, symbols, timeframe, 'right')
+
+            if time_begin < out_valid.time[0]:
+                if not timeframe.is_calendar and timeframe.value <= TIME_UNITS_IN_ONE_DAY:
+                    raise self._coverage_period_error(indicator_name, symbols, timeframe, 'left')
+                else:
+                    if timeframe.next_bar_time(time_begin) < out_valid.time[0]:
+                        raise self._coverage_period_error(indicator_name, symbols, timeframe, 'left')
+                    else:
+                        time_begin_slice = timeframe.next_bar_time(time_begin)
+
+        return out_valid[time_begin_slice: timeframe.next_bar_time(time_end)]
+
+    def _coverage_period_error(self, indicator_name, symbol, timeframe, side):
+        error = LTIExceptionOutOfThePeriod()
+        request = _ohlcv_request(self, symbol)
+        if request is None or indicator_name != 'OHLCV':
+            return error
+
+        if self.indicators_mode == IndicatorsMode.fixed:
+            outside_left = request.start < self.time_begin
+            outside_right = request.end > self.time_end
+            if (side == 'left' and outside_left) or (side == 'right' and outside_right):
+                return request.annotate(error, 'outside_work_period',
+                                        'both' if outside_left and outside_right else side, 'work_period',
+                                        self.time_begin, self.time_end)
+
+        if side == 'right':
+            now = request.clock_time
+            if now is None:
+                now = _history_bounds_now()
+            if timeframe.begin_of_tf(request.end) > now + datasources.MAX_CLIENT_TIME_ERROR:
+                return request.annotate(error, 'after_current_time', 'right', 'current_time', known_end=now)
+
+        side = side if timeframe == request.timeframe else None
+        return request.coverage_error(error, side)
+
+    def get_indicator_out(self, indicator_name, indicator_module, symbols, timeframe, indicator_kwargs, time_begin,
+                          time_end):
+
+        use_time_begin, use_time_end = self.check_call_time_intervals(time_begin, time_end, timeframe)
+        request = _ohlcv_request(self, symbols)
+        if request is not None and indicator_name == 'OHLCV' and request.timeframe == timeframe:
+            request.start, request.end = use_time_begin, use_time_end
+
+        return self.get_indicator_out_raw(indicator_name, indicator_module, symbols, timeframe, indicator_kwargs, use_time_begin, use_time_end)
+
+    def get_indicator_out_raw(self, indicator_name, indicator_module, symbols, timeframe, indicator_kwargs, time_begin,
+                          time_end):
+
+        # The declared bar-count windows are refused below 1 before the cache lookup,
+        # the first quote of any dependency and the first line of the calculation.
+        check_declared_windows(indicator_module, indicator_kwargs)
+
+        no_cached = hasattr(indicator_module, 'no_cached') and indicator_module.no_cached
+
+        if no_cached:
+            out = indicator_module.get_indicator_out(self, symbols, timeframe, time_begin, time_end,
+                                                     **indicator_kwargs)
+        else:
+            out = self.get_indicator_out_cached(indicator_name, indicator_module, symbols, timeframe, indicator_kwargs,
+                                                time_begin, time_end)
+
+        return out
+
+    def reset(self, timeframe=None):
+
+        if timeframe is None:
+            self.cache = {}
+            self._live_days.clear()
+            return
+
+        timeframe = Timeframe.cast(timeframe)
+        for key in tuple(self.cache.keys()):
+            key_timeframe = key[2]
+            assert isinstance(key_timeframe, Timeframe)
+            if key_timeframe == timeframe:
+                self.cache.pop(key)
+
+        source_timeframe = timeframe
+        if timeframe.is_calendar or timeframe.value > TIME_UNITS_IN_ONE_DAY:
+            source_timeframe = Timeframe.t1d
+        for key in tuple(self._live_days):
+            if key[1] == source_timeframe:
+                self._live_days.pop(key)
+
+    @staticmethod
+    def key_from_args(indicator, symbols, timeframe, kwargs):
+        return (indicator,
+                symbols.lower() if isinstance(symbols, str) else symbols,
+                timeframe,
+                tuple(kwargs.items()))
+
+    def get_bar_data(self, symbol, timeframe, bar_for_grow=None):
+
+        if self.indicators_mode == IndicatorsMode.offline:
+            return self.get_bar_data_offline()  # from pandas
+
+        return self.get_bar_data_online(symbol, timeframe, bar_for_grow)
+
+    def get_bar_data_offline(self):
+        return self.source_data
+
+    def get_bar_data_online(self, symbol, timeframe, bar_for_grow, *, restore_empty_bars=True):
+
+        if self.indicators_mode == IndicatorsMode.live:
+            return self.get_bar_data_live(symbol, timeframe, timeframe, restore_empty_bars=restore_empty_bars)
+
+        time_start_d = np.datetime64(self.time_begin, 'D')
+        time_end = timeframe.begin_of_tf(self.time_end)
+
+        if bar_for_grow is None or len(bar_for_grow) < 2:
+            bar_data = self.source_data.get_bar_data(symbol, timeframe, time_start_d, time_end)
+        else:
+
+            time_start_last_day_d = np.datetime64(bar_for_grow.time[-1], 'D')
+            time_start_last_day = np.datetime64(time_start_last_day_d, TIME_TYPE_UNIT)
+
+            new_day_data = self.source_data.get_bar_data(symbol, timeframe,
+                                                         time_start_last_day_d, time_end,
+                                                         bar_for_grow[time_start_last_day:])
+
+            if bar_for_grow.time[0] == time_start_last_day:
+                bar_data = new_day_data
+            else:
+                bar_data = bar_for_grow[:time_start_last_day] + new_day_data
+
+        if bar_data.is_live:
+            time_end = bar_data.time[-1] + (timeframe.value if self.with_incomplete_bar else -1)
+            bar_data = bar_data[: time_end + timeframe.value]
+
+        bar_data.close[bar_data.close == 0] = np.nan  # for old version compatibility
+        self.check_bar_data(bar_data)
+
+        if restore_empty_bars and self.config['restore_empty_bars']:
+            bar_data.restore_bar_data()
+
+        return bar_data
+
+    def get_bar_data_live(self, symbol, source_timeframe, output_timeframe, *, restore_empty_bars=True):
+
+        history_start = self.source_data.online_source.history_start
+        time_start = max(self.time_begin.astype('datetime64[D]'), history_start)
+        if source_timeframe != output_timeframe:
+            # A label denotes the whole aggregate, even when the pool starts inside it.
+            first_day = history_start.astype('datetime64[D]')
+            if first_day < history_start:
+                first_day += np.timedelta64(1, 'D')
+            time_start = max(output_timeframe.begin_of_tf(self.time_begin).astype('datetime64[D]'), first_day)
+        time_end = self.live_time_end(output_timeframe)
+        key = (symbol.lower(), source_timeframe)
+        live_days, retry_days = self._live_days.setdefault(key, ({}, {}))
+        day_updates = {}
+        bar_data = self.source_data.get_bar_data(symbol, source_timeframe, time_start, time_end,
+                                                 live_now=self.time_end, live_days=live_days, retry_days=retry_days,
+                                                 day_updates=day_updates)
+
+        current_start = source_timeframe.begin_of_tf(self.time_end)
+        bar_data.close[bar_data.close == 0] = np.nan  # for old version compatibility
+        if bar_data.end_bar_time == current_start and np.isnan(bar_data.close[-1]):
+            bar_data = bar_data[:-1]
+
+        # Day normalization keeps its midnight grid; unavailable source history is not a gap.
+        bar_data = bar_data[int(np.searchsorted(bar_data.time, time_start)):]
+        self.check_bar_data(bar_data)
+
+        if restore_empty_bars and source_timeframe == output_timeframe and self.config['restore_empty_bars']:
+            if bar_data.is_empty():
+                bar_data = bar_data[:0]
+            else:
+                bar_data.restore_bar_data()
+
+        # Only an accepted series can commit gaps in its raw daily grids.
+        try:
+            for date, day in day_updates.items():
+                if date in retry_days and day is not None and not day.is_incomplete_day and not day.is_entire():
+                    self.source_data.save_live_day(date, day, self.time_end, live_days, retry_days)
+        except Exception as error:
+            request = _ohlcv_request(self, symbol)
+            if request is not None and getattr(error, 'details', None) is None:
+                request.annotate(error, 'read_failed')
+            raise
+        live_days.update(day_updates)
+        for date in day_updates:
+            retry_days.pop(date, None)
+        return bar_data
+
+    def check_bar_data(self, bar_data):
+
+        empty_bars_count, empty_bars_fraction, empty_bars_consecutive = None, None, None
+
+        if self.config['endpoints_required']:
+            if len(bar_data) == 0:
+                raise self._bar_coverage_error(LTIExceptionQuotationDataNotFound(bar_data.symbol, None), bar_data)
+            if np.isnan(bar_data.close[0]):
+                error = LTIExceptionQuotationDataNotFound(bar_data.symbol, bar_data.time[0])
+                raise self._bar_coverage_error(error, bar_data, 'both' if np.isnan(bar_data.close[-1]) else 'left')
+            if np.isnan(bar_data.close[-1]):
+                error = LTIExceptionQuotationDataNotFound(bar_data.symbol, bar_data.time[-1])
+                raise self._bar_coverage_error(error, bar_data, 'right')
+
+        max_empty_bars_fraction, max_empty_bars_consecutive = self.config['max_empty_bars_fraction'], self.config[
+            'max_empty_bars_consecutive']
+        if len(bar_data) and (max_empty_bars_fraction >= 0 or max_empty_bars_consecutive >= 0):
+
+            empty_bars_count, empty_bars_fraction, empty_bars_consecutive = bar_data.get_skips()
+            bar_data.data.update({
+                'empty_bars_count': empty_bars_count,
+                'empty_bars_fraction': empty_bars_fraction,
+                'empty_bars_consecutive': empty_bars_consecutive
+            })
+            if (empty_bars_fraction is not None and max_empty_bars_fraction >= 0 and empty_bars_fraction > max_empty_bars_fraction) \
+                    or (empty_bars_consecutive is not None and max_empty_bars_consecutive >= 0 and empty_bars_consecutive > max_empty_bars_consecutive):
+                error = LTIExceptionTooManyEmptyBars(self.datasource_name,
+                                                     bar_data.symbol,
+                                                     bar_data.timeframe,
+                                                     bar_data.first_bar_time,
+                                                     bar_data.end_bar_time,
+                                                     empty_bars_fraction,
+                                                     empty_bars_consecutive)
+                raise self._bar_coverage_error(error, bar_data)
+
+        return empty_bars_count, empty_bars_fraction, empty_bars_consecutive
+
+    @staticmethod
+    def _has_partial_coverage(request, bar_data):
+        in_window = (bar_data.time >= request.start) & (bar_data.time <= request.end)
+        close = bar_data.close[in_window]
+        return bool(np.any(np.isfinite(close) & (close > 0)))
+
+    def _bar_coverage_error(self, error, bar_data, side=None):
+        symbol = None if self.indicators_mode == IndicatorsMode.offline else bar_data.symbol
+        request = _ohlcv_request(self, symbol)
+        if request is not None:
+            if side is not None and bar_data.timeframe == request.timeframe:
+                in_window = (bar_data.time >= request.start) & (bar_data.time <= request.end)
+                close = bar_data.close[in_window]
+                left = bool(close.size and np.isnan(close[0]))
+                right = bool(close.size and np.isnan(close[-1]))
+                side = 'both' if left and right else 'left' if left else 'right' if right else None
+            else:
+                side = None
+            # Offline input has known provenance. Legacy online caches do not:
+            # their positive closes may have been carried over from earlier bars.
+            partial = self.indicators_mode == IndicatorsMode.offline and self._has_partial_coverage(request, bar_data)
+            request.coverage_error(error, side, partial)
+        return error
+
+
+def _is_missing_module(module_name, missing_name):
+    # Falling back to the builtin lookup is allowed only when the custom indicator file itself
+    # or one of its parent packages is absent. Any other missing dependency means an existing
+    # custom module failed to import, so the original error must reach the caller unchanged.
+    return missing_name is not None and (missing_name == module_name
+                                         or module_name.startswith(f'{missing_name}.'))
+
+
+class IndicatorProxy(ABC):
+
+    def __init__(self, indicator_name, indicators):
+
+        self.indicator_name = indicator_name
+
+        self.indicator_module = None
+        if indicators.custom_indicators is not None:
+            custom_module_name = f'{indicators.custom_indicators}{indicator_name}'
+            try:
+                self.indicator_module = importlib.import_module(custom_module_name)
+                self.indicators = indicators
+            except ModuleNotFoundError as error:
+                if not _is_missing_module(custom_module_name, error.name):
+                    raise
+
+        if self.indicator_module is None:
+            try:
+                self.indicator_module = importlib.import_module(f'.{indicator_name}', __package__)
+                self.indicators = indicators
+            except ModuleNotFoundError as error:
+                if error.name == f'{__package__}.{indicator_name}':
+                    raise LTIExceptionIndicatorNotFound(indicator_name) from error
+                raise
+
+    @abstractmethod
+    def __call__(self, *args, **kwargs):
+        pass
+
+    def full_data(self, symbols, timeframe, **kwargs):
+
+        time_begin = np.datetime64(np.datetime64(self.indicators.time_begin, 'D'), TIME_TYPE_UNIT)
+
+        time_end = None if self.indicators.indicators_mode == IndicatorsMode.live else\
+            np.datetime64(np.datetime64(self.indicators.time_end, 'D') + 1, TIME_TYPE_UNIT) - 1
+
+        return self.indicators.get_indicator_out(self.indicator_name, self.indicator_module, symbols, timeframe,
+                                                 kwargs, time_begin, time_end)
+
+    def data(self, symbols, timeframe, time_begin, time_end, **kwargs):
+
+        return self.indicators.get_indicator_out_raw(self.indicator_name, self.indicator_module, symbols, timeframe,
+                                                 kwargs, time_begin, time_end)
+
+    def _call_ohlcv(self, symbol, timeframe, time_begin, time_end, kwargs):
+        request = _OHLCVRequest(self.indicators, symbol)
+        token = _active_ohlcv_request.set(request)
+        try:
+            request.start = cast_time(time_begin)
+            request.end = cast_time(time_end, True)
+            request.timeframe = Timeframe.cast(timeframe)
+            if (self.indicators.indicators_mode != IndicatorsMode.offline
+                    and request.start is not None and request.end is not None and request.start > request.end):
+                raise LTIExceptionTimeBeginLaterTimeEnd(request.start, request.end)
+            if self.indicators.indicators_mode == IndicatorsMode.live and request.start is None:
+                request.start = self.indicators.time_begin
+            return self.indicators.get_indicator_out(self.indicator_name, self.indicator_module, symbol,
+                                                     request.timeframe, kwargs, request.start, request.end)
+        except (LTIExceptionQuotationDataNotFound, LTIExceptionEmptyBarData, LTIExceptionTooLittleData) as error:
+            if error.details is None:
+                request.coverage_error(error)
+            raise
+        except (LTIExceptionBadTimeParameter, LTIExceptionTimeBeginLaterTimeEnd, LTIExceptionOutOfThePeriod,
+                ValueError, IndexError) as error:
+            if getattr(error, 'details', None) is None:
+                request.annotate(error)
+            raise
+        finally:
+            _active_ohlcv_request.reset(token)
+
+
+class IndicatorProxyOnline(IndicatorProxy):
+
+    def __call__(self, symbols, timeframe, time_begin=None, time_end=None, **kwargs):
+        if self.indicator_name == 'OHLCV':
+            return self._call_ohlcv(symbols, timeframe, time_begin, time_end, kwargs)
+        use_time_begin, use_time_end = cast_time(time_begin), cast_time(time_end, True)
+        use_timeframe = Timeframe.cast(timeframe)
+
+        if use_time_begin is not None and use_time_end is not None and use_time_begin > use_time_end:
+            raise LTIExceptionTimeBeginLaterTimeEnd(use_time_begin, use_time_end)
+
+        return self.indicators.get_indicator_out(self.indicator_name, self.indicator_module, symbols, use_timeframe,
+                                                 kwargs, use_time_begin, use_time_end)
+
+
+class IndicatorProxyOffline(IndicatorProxy):
+
+    def __call__(self, time_begin=None, time_end=None, **kwargs):
+        if self.indicator_name == 'OHLCV':
+            return self._call_ohlcv(None, self.indicators.offline_timeframe, time_begin, time_end, kwargs)
+        use_time_begin, use_time_end = cast_time(time_begin), cast_time(time_end, True)
+
+        return self.indicators.get_indicator_out(self.indicator_name, self.indicator_module, None,
+                                                 self.indicators.offline_timeframe,
+                                                 kwargs, use_time_begin, use_time_end)
+
+
+def helo_append(help_list, doc_str):
+    help_list.append(f'- {doc_str}')
+
+
+def indicators_list():
+    import os.path as path
+    import glob
+
+    indicator_modules_path = path.split(__file__)[0]
+    file_indicators = [path.basename(file_name) for file_name in glob.glob(path.join(indicator_modules_path, '*.py'))]
+    file_indicators.sort()
+    indicator_list = [path.splitext(file)[0] for file in file_indicators]
+    return list(filter(lambda x: x[0] != '_', indicator_list))
+
+
+def help(mode=0):
+
+    class Help:
+
+        def __init__(self, content):
+            self.content = content
+
+        def __str__(self):
+            return self.content
+
+        def __repr__(self):
+            return self.content
+
+    help_list = []
+    for module_name in indicators_list():
+        module = importlib.import_module(f'.{module_name}', __package__)
+        if module.__doc__:
+            if mode == 0:
+                helo_append(help_list, '\n'.join([module.__doc__, '']))
+            elif mode == 1:
+                doc = module.__doc__.splitlines()
+                first_line = f'{doc[0]} - {doc[1]}'
+                doc.pop(0)
+                doc[0] = first_line
+                helo_append(help_list, '\n'.join(doc))
+            else:
+                doc = module.__doc__.splitlines()
+                first_line = f'{doc[0]} - {doc[1]}'
+                helo_append(help_list, first_line)
+
+        else:
+            help_list.append(f'{module_name}(?)')
+
+    return Help('\n'.join(help_list))
